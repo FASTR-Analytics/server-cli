@@ -1,7 +1,7 @@
 import { join } from "@std/path/join";
 import { getConfig } from "../../core/config.ts";
 import { getPostgresPort } from "../../core/port-utils.ts";
-import { SUBDIRECTORIES } from "../../core/constants.ts";
+import { POSTGRES_IMAGE, SUBDIRECTORIES } from "../../core/constants.ts";
 import { Server } from "../../core/types.ts";
 import { colors } from "../../utils/colors.ts";
 import { runAdminContainer } from "./run-admin-container.ts";
@@ -90,22 +90,13 @@ export async function runContainer(
   const chdRemovePostgresContainer = cmdRemovePostgresContainer.spawn();
   await chdRemovePostgresContainer.output();
 
-  const postgresPort = getPostgresPort(serverInfo.port);
   const cmdRunPostgres = new Deno.Command("docker", {
-    args: [
-      "run",
-      "-dt",
-      "--name", `${serverInfo.id}-postgres`,
-      "--network", serverInfo.id,
-      "-p", `${postgresPort}:5432`,
-      "-e", `POSTGRES_PASSWORD=${config.postgresPassword}`,
-      "-e", `PGDATA=/var/lib/postgresql/data/pgdata`,
-      "-v", `${join(instanceDirPath, "databases")}:/var/lib/postgresql/data`,
-      "-v", `${join(instanceDirPath, "runs")}:/app/runs`,
-      "postgres:17.4",
-      "-c", "shared_preload_libraries=pg_stat_statements",
-      "-c", "pg_stat_statements.track=all",
-    ],
+    args: postgresRunArgs({
+      name: `${serverInfo.id}-postgres`,
+      network: serverInfo.id,
+      instanceDirPath,
+      hostPort: getPostgresPort(serverInfo.port),
+    }),
   });
   const chdRunPostgres = cmdRunPostgres.spawn();
   await chdRunPostgres.output();
@@ -220,6 +211,36 @@ export async function runContainer(
   // If pgAdmin is running, connect it to this server's network so it can
   // reach the newly started postgres container.
   await connectPgAdminToNetwork(serverInfo.id);
+}
+
+/**
+ * `docker run` arguments for an instance's Postgres container. Shared by
+ * `wb run` and `wb restore` (which loads a backup into a temporary container
+ * on the same data folder before the app first starts), so both always use
+ * the same image, data layout and settings.
+ */
+export function postgresRunArgs(opts: {
+  name: string;
+  network: string;
+  instanceDirPath: string;
+  /** Host port to publish 5432 on; omitted for a container nothing outside reaches. */
+  hostPort?: number;
+}): string[] {
+  const config = getConfig();
+  return [
+    "run",
+    "-dt",
+    "--name", opts.name,
+    "--network", opts.network,
+    ...(opts.hostPort !== undefined ? ["-p", `${opts.hostPort}:5432`] : []),
+    "-e", `POSTGRES_PASSWORD=${config.postgresPassword}`,
+    "-e", `PGDATA=/var/lib/postgresql/data/pgdata`,
+    "-v", `${join(opts.instanceDirPath, "databases")}:/var/lib/postgresql/data`,
+    "-v", `${join(opts.instanceDirPath, "runs")}:/app/runs`,
+    POSTGRES_IMAGE,
+    "-c", "shared_preload_libraries=pg_stat_statements",
+    "-c", "pg_stat_statements.track=all",
+  ];
 }
 
 function getServerImageName(version: string): string {

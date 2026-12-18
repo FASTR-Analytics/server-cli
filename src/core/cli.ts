@@ -18,6 +18,7 @@ import { handleFixValkey } from "../commands/docker/fix-valkey.ts";
 import { handleRunPgAdmin } from "../commands/docker/run-pgadmin.ts";
 import { handleStopPgAdmin } from "../commands/docker/stop-pgadmin.ts";
 import { handleMoveVolume } from "../commands/move-volume.ts";
+import { handleRestore } from "../commands/restore.ts";
 import { showHelp } from "../utils/help.ts";
 import { colors } from "../utils/colors.ts";
 
@@ -41,7 +42,8 @@ export async function runCLI(): Promise<void> {
     command !== "remove-ssl" &&
     command !== "list-ssl" &&
     command !== "list-nginx" &&
-    command !== "move-volume";
+    command !== "move-volume" &&
+    command !== "restore";
   const args = needsArgParsing
     ? parseArgs(Deno.args, {
         boolean: ["pull", "interactive", "help", "force"],
@@ -256,6 +258,66 @@ export async function runCLI(): Promise<void> {
     await handleMoveVolume(config.serversFilePath, targets, newVolume, config.mountPath, {
       dryRun: moveArgs.includes("--dry-run"),
       force: args.force,
+    });
+    Deno.exit(0);
+  }
+
+  // Handle restore command
+  if (command === "restore") {
+    const usage =
+      "Usage: wb restore <id> --into <new-id> [--volume <name>] [--skip-csvs] [--snapshot latest|<id>|YYYY-MM-DD] [--dry-run]\n" +
+      "       wb restore <id...> | @tag | all --in-place [--snapshot latest|<id>|YYYY-MM-DD] [--dry-run] [--force]";
+    const valueFlags = new Set(["--into", "--snapshot", "--volume"]);
+    const boolFlags = new Set(["--in-place", "--skip-csvs", "--dry-run", "--force", "-f"]);
+    const values: Record<string, string> = {};
+    const present = new Set<string>();
+    const positionals: string[] = [];
+    const restoreArgs = rawArgs.slice(1);
+    for (let i = 0; i < restoreArgs.length; i++) {
+      const a = restoreArgs[i];
+      if (valueFlags.has(a)) {
+        const v = restoreArgs[i + 1];
+        if (!v || v.startsWith("-")) {
+          console.error(colors.red(`Error: ${a} needs a value`));
+          console.error(colors.dim(usage));
+          Deno.exit(1);
+        }
+        values[a] = v;
+        i++;
+      } else if (boolFlags.has(a)) {
+        present.add(a);
+      } else if (a.startsWith("-")) {
+        console.error(colors.red(`Error: Unknown option ${a}`));
+        console.error(colors.dim(usage));
+        Deno.exit(1);
+      } else {
+        positionals.push(a);
+      }
+    }
+    const into = values["--into"];
+    const inPlace = present.has("--in-place");
+    const fail = (message: string) => {
+      console.error(colors.red(`Error: ${message}`));
+      console.error(colors.dim(usage));
+      Deno.exit(1);
+    };
+    if (positionals.length === 0) fail("Server ID required");
+    if (!into && !inPlace) {
+      fail("Choose --into <new-id> (a copy next to the live instance) or --in-place (replace the live data)");
+    }
+    if (into && inPlace) fail("--into and --in-place can't be used together");
+    if (!into && (values["--volume"] || present.has("--skip-csvs"))) {
+      fail("--volume and --skip-csvs only apply to --into (an in-place restore is always complete)");
+    }
+    if (into && present.has("--force")) fail("--force only applies to --in-place (--into asks nothing)");
+    await handleRestore(config.serversFilePath, positionals, config.mountPath, {
+      into,
+      inPlace,
+      snapshot: values["--snapshot"],
+      volume: values["--volume"],
+      skipCsvs: present.has("--skip-csvs"),
+      dryRun: present.has("--dry-run"),
+      force: present.has("--force") || present.has("-f"),
     });
     Deno.exit(0);
   }

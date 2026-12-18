@@ -7,9 +7,14 @@ import { stopAdminContainer } from "./stop-admin-container.ts";
 import { colors } from "../../utils/colors.ts";
 import { describeBusy, getInstanceBusy } from "../../utils/instance-busy.ts";
 
+// Read by the crash-check cron job so a deliberate stop doesn't alert or
+// auto-restart. WB_STATE_DIR is only for running wb somewhere other than the
+// server (tests); the server always uses /var/lib/wb.
+const STATE_DIR = Deno.env.get("WB_STATE_DIR") ?? "/var/lib/wb";
+
 export async function markIntentionalStop(name: string): Promise<void> {
   const ts = Math.floor(Date.now() / 1000);
-  await Deno.writeTextFile("/var/lib/wb/intentional-stops", `${name}:${ts}\n`, { append: true });
+  await Deno.writeTextFile(`${STATE_DIR}/intentional-stops`, `${name}:${ts}\n`, { append: true });
 }
 
 /** Stops every container belonging to a server (app, admin, valkey, postgres), marking each stop as intentional. */

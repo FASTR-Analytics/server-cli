@@ -214,6 +214,28 @@ wb move-volume all volume05 --dry-run   # show the plan and space check only
 wb move-volume all volume05             # accepts all / @tag / server=VERSION
 wb move-volume @staging volume05 --force  # skip the confirmation prompt
 
+# Restore from the off-site backup (restic, made nightly by fastr-backup.sh).
+# Reads the repository, keys and password from /etc/fastr-backup/fastr-backup.conf
+# (override with FASTR_BACKUP_CONF); nothing secret is built into wb.
+#
+# A copy next to the live instance (drills, or getting back deleted data).
+# The live instance is not touched; scheduled DHIS2 imports are switched off in the copy.
+wb restore malawi --into restore-malawi --dry-run         # plan + space check only
+wb restore malawi --into restore-malawi
+wb restore nigeria --into restore-nigeria --skip-csvs     # leave out results-package CSVs
+wb restore nigeria --into restore-nigeria --volume volume06
+wb init-nginx restore-malawi && wb init-ssl restore-malawi  # after its DNS record exists
+#
+# In place: replace an instance's data with the backup. The backup is restored next
+# to the live folder while the instance keeps running; then it is stopped, its folder
+# renamed to <folder>.before-restore-<time> (kept, not deleted) and it starts on the
+# restored data. Refuses busy instances; asks you to type the id (--force skips that).
+wb restore malawi --in-place
+wb restore all --in-place --dry-run    # accepts all / @tag / server=VERSION
+#
+# Both: --snapshot latest (default) | a files snapshot id | a UTC date YYYY-MM-DD
+wb restore malawi --into restore-malawi --snapshot 2026-12-16
+
 # List configurations
 wb list-nginx
 wb list-ssl
