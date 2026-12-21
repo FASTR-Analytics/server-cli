@@ -224,7 +224,10 @@ wb restore malawi --into restore-malawi --dry-run         # plan + space check o
 wb restore malawi --into restore-malawi
 wb restore nigeria --into restore-nigeria --skip-csvs     # leave out results-package CSVs
 wb restore nigeria --into restore-nigeria --volume volume06
-wb init-nginx restore-malawi && wb init-ssl restore-malawi  # after its DNS record exists
+# The copy also gets its public address, https://<new-id>.<domain> (nginx site + certificate).
+# Create its DNS A record first: wb checks it before restoring anything, by asking the
+# domain's own name servers, so a missing record never gets cached as "not found".
+wb restore malawi --into restore-malawi --no-public       # no public address
 #
 # In place: replace an instance's data with the backup. The backup is restored next
 # to the live folder while the instance keeps running; then it is stopped, its folder

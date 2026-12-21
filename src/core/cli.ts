@@ -265,10 +265,10 @@ export async function runCLI(): Promise<void> {
   // Handle restore command
   if (command === "restore") {
     const usage =
-      "Usage: wb restore <id> --into <new-id> [--volume <name>] [--skip-csvs] [--snapshot latest|<id>|YYYY-MM-DD] [--dry-run]\n" +
+      "Usage: wb restore <id> --into <new-id> [--volume <name>] [--skip-csvs] [--no-public] [--snapshot latest|<id>|YYYY-MM-DD] [--dry-run]\n" +
       "       wb restore <id...> | @tag | all --in-place [--snapshot latest|<id>|YYYY-MM-DD] [--dry-run] [--force]";
     const valueFlags = new Set(["--into", "--snapshot", "--volume"]);
-    const boolFlags = new Set(["--in-place", "--skip-csvs", "--dry-run", "--force", "-f"]);
+    const boolFlags = new Set(["--in-place", "--skip-csvs", "--no-public", "--dry-run", "--force", "-f"]);
     const values: Record<string, string> = {};
     const present = new Set<string>();
     const positionals: string[] = [];
@@ -309,13 +309,17 @@ export async function runCLI(): Promise<void> {
     if (!into && (values["--volume"] || present.has("--skip-csvs"))) {
       fail("--volume and --skip-csvs only apply to --into (an in-place restore is always complete)");
     }
-    if (into && present.has("--force")) fail("--force only applies to --in-place (--into asks nothing)");
+    if (!into && present.has("--no-public")) {
+      fail("--no-public only applies to --into (an in-place restore keeps the address it has)");
+    }
+    if (into && (present.has("--force") || present.has("-f"))) fail("--force only applies to --in-place (--into asks nothing)");
     await handleRestore(config.serversFilePath, positionals, config.mountPath, {
       into,
       inPlace,
       snapshot: values["--snapshot"],
       volume: values["--volume"],
       skipCsvs: present.has("--skip-csvs"),
+      isPublic: !!into && !present.has("--no-public"),
       dryRun: present.has("--dry-run"),
       force: present.has("--force") || present.has("-f"),
     });

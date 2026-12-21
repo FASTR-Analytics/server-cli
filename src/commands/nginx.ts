@@ -1,5 +1,6 @@
 import { dirname, join } from "@std/path";
 import { ServerStore } from "../core/server-store.ts";
+import { Server } from "../core/types.ts";
 import { colors } from "../utils/colors.ts";
 
 export async function handleInitNginx(
@@ -18,6 +19,38 @@ export async function handleInitNginx(
     Deno.exit(1);
   }
 
+  try {
+    await setupNginx(server, domain, sitesAvailablePath, sitesEnabledPath);
+  } catch (error) {
+    console.error(colors.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+    Deno.exit(1);
+  }
+}
+
+async function run(cmd: string, args: string[]): Promise<{ ok: boolean; output: string }> {
+  const out = await new Deno.Command(cmd, { args, stdout: "piped", stderr: "piped" }).output();
+  const text = new TextDecoder().decode(out.stdout) + new TextDecoder().decode(out.stderr);
+  return { ok: out.success, output: text.trim() };
+}
+
+export async function nginxIsActive(): Promise<boolean> {
+  return (await run("systemctl", ["is-active", "--quiet", "nginx"])).ok;
+}
+
+/**
+ * Creates (or re-enables) a server's nginx site and loads it. Every country
+ * shares this nginx, so the new config is tested with `nginx -t` first, and
+ * loaded with a reload rather than a restart: open connections (including live
+ * co-editing) are kept, and nginx stays on its old config if the reload fails.
+ * On any failure the change is undone and an error is thrown.
+ */
+export async function setupNginx(
+  server: Server,
+  domain: string,
+  sitesAvailablePath: string,
+  sitesEnabledPath: string,
+): Promise<void> {
+  const serverId = server.id;
   const subdomain = `${serverId}.${domain}`;
   const port = server.port;
   const nginxFileText = `server {
@@ -176,42 +209,57 @@ export async function handleInitNginx(
   }
 
   const nginxFilePath = join(sitesAvailablePath, subdomain);
-  
+  let createdFile = false;
   try {
     await Deno.lstat(nginxFilePath);
     console.log(colors.yellow(`✓ Nginx config already exists`));
   } catch {
     await Deno.writeTextFile(nginxFilePath, nginxFileText);
+    createdFile = true;
     console.log(colors.green(`✓ Created nginx config`));
   }
 
   const nginxSymlinkPath = join(sitesEnabledPath, subdomain);
-  
+  let hadSymlink = false;
   try {
     await Deno.lstat(nginxSymlinkPath);
     await Deno.remove(nginxSymlinkPath);
+    hadSymlink = true;
     console.log(colors.yellow(`✓ Removed existing symlink`));
   } catch {
     // Symlink doesn't exist
   }
-  
+
   await Deno.symlink(nginxFilePath, nginxSymlinkPath);
   console.log(colors.green(`✓ Created symlink in sites-enabled`));
 
-  console.log(colors.cyan(`\nRestarting nginx...`));
-  const cmd = new Deno.Command("service", {
-    args: ["nginx", "restart"],
-  });
-  const child = cmd.spawn();
-  const output = await child.output();
-  
-  if (!output.success) {
-    console.error(colors.red("Failed to restart nginx"));
-    console.error(colors.dim("You may need to restart nginx manually: sudo service nginx restart"));
-  } else {
-    console.log(colors.green(`✓ Nginx restarted successfully`));
+  // Puts sites-enabled back the way it was (the site file too, if this run made it)
+  const undo = async () => {
+    if (!hadSymlink) await Deno.remove(nginxSymlinkPath).catch(() => {});
+    if (createdFile) await Deno.remove(nginxFilePath).catch(() => {});
+  };
+
+  const test = await run("nginx", ["-t"]);
+  if (!test.ok) {
+    await undo();
+    throw new Error(
+      `nginx -t failed, so nginx was left as it was and the change was undone:\n${test.output}`,
+    );
   }
-  
+  console.log(colors.green(`✓ nginx -t passed`));
+
+  const action = (await nginxIsActive()) ? "reload" : "start";
+  console.log(colors.cyan(`\nLoading the new config (nginx ${action})...`));
+  const load = await run("service", ["nginx", action]);
+  const active = await nginxIsActive();
+  if (!load.ok || !active) {
+    await undo();
+    throw new Error(
+      `nginx ${action} failed (${load.output || "no output"}). The change was undone; nginx is ${active ? "still running on its old config" : "NOT running: check it now with service nginx status"}`,
+    );
+  }
+  console.log(colors.green(`✓ Nginx is running with the new site`));
+
   console.log(colors.green(`\n✓ Nginx setup complete for ${serverId}`));
   console.log(colors.dim(`Site will be available at: http://${subdomain}`));
 }

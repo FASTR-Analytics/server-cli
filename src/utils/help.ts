@@ -43,6 +43,7 @@ ${colors.bold("INITIALIZATION COMMANDS")} ${colors.dim("(setup server infrastruc
   ${colors.cyan("wb restore <id> --into <new-id>")} Restore a copy of an instance from the off-site backup, next to the live one
   ${colors.dim("    --volume <name> puts it on another volume, --skip-csvs leaves results-package CSVs out;")}
   ${colors.dim("    scheduled DHIS2 imports are switched off in the copy")}
+  ${colors.dim("    also sets up https://<new-id>.<domain>; its DNS A record must exist first. --no-public skips that")}
   ${colors.cyan("wb restore <id...> --in-place")} Replace an instance's data with the backup (live folder is renamed, not deleted)
   ${colors.dim("    accepts all / @tag / server=VERSION; asks you to type the id (--force skips that); refuses busy instances")}
   ${colors.dim("    both: --snapshot latest|<id>|YYYY-MM-DD picks the night, --dry-run shows the plan and space check")}

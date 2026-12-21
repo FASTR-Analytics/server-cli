@@ -6,7 +6,12 @@ import { SUBDIRECTORIES } from "../core/constants.ts";
 import { Server } from "../core/types.ts";
 import { markIntentionalStop, stopServerContainers } from "./docker/stop.ts";
 import { postgresRunArgs, runContainer } from "./docker/run-container.ts";
+import { nginxIsActive, setupNginx } from "./nginx.ts";
+import { setupSsl } from "./ssl.ts";
+import { getConfig } from "../core/config.ts";
 import { colors } from "../utils/colors.ts";
+import { requireDnsPointsHere } from "../utils/dns.ts";
+import { extractPortFromNginxFile } from "../utils/nginx-parser.ts";
 import { describeBusy, getInstanceBusy } from "../utils/instance-busy.ts";
 
 // Restores instances from the off-site restic backup made nightly by
@@ -29,6 +34,8 @@ export type RestoreOptions = {
   volume?: string;
   /** --into only: leave out results-package CSVs. */
   skipCsvs: boolean;
+  /** --into only: also set up the copy's nginx site and certificate (the default). */
+  isPublic: boolean;
   /** Print the plan and space check, change nothing. */
   dryRun: boolean;
   /** Skip the typed confirmation (in-place only; there is no busy override). */
@@ -77,6 +84,7 @@ type RestorePlan = {
   dbSnap: Snapshot;
   tree: Tree;
   skipCsvs: boolean;
+  isPublic: boolean;
   dumpBytes: number;
   needBytes: number;
 };
@@ -336,6 +344,20 @@ async function planOne(
     if ((await pathExists(finalDir)) && !(await hasNoFiles(finalDir))) {
       throw new Error(`${finalDir} already holds files; a copy needs an empty or missing folder (wb remove-dirs ${target.id})`);
     }
+    const { domain, sitesAvailablePath } = getConfig();
+    // Left from an earlier copy with the same id: wb run refuses a site file
+    // for another port, so say so before restoring rather than after
+    const siteFile = join(sitesAvailablePath, `${target.id}.${domain}`);
+    const sitePort = await extractPortFromNginxFile(siteFile);
+    if (sitePort !== null && sitePort !== target.port) {
+      throw new Error(`an old nginx site for '${target.id}' points to port ${sitePort}, but the copy will use ${target.port}; remove ${siteFile} and its link in sites-enabled first`);
+    }
+    if (options.isPublic) {
+      if (!Deno.env.get("CERTBOT_EMAIL")) {
+        throw new Error("CERTBOT_EMAIL is not set, so no certificate can be requested (or pass --no-public)");
+      }
+      await requireDnsPointsHere(target.id, domain);
+    }
   } else {
     target = source;
     basePath = sourceBase;
@@ -371,6 +393,7 @@ async function planOne(
     dbSnap,
     tree,
     skipCsvs,
+    isPublic: options.isPublic,
     dumpBytes,
     needBytes: tree.bytes + dumpBytes * DB_SIZE_FACTOR,
   };
@@ -499,7 +522,8 @@ async function restoreDatabase(plan: RestorePlan): Promise<void> {
       // A copy must not import from DHIS2 alongside the real instance
       const off = await psql(temp, "main", "update dataset_hmis_scheduled_imports set enabled = false where enabled");
       if (off.ok) {
-        console.log(colors.green(`  ✓ Scheduled DHIS2 imports switched off in the copy (${off.out.replace(/^UPDATE /, "")} were on)`));
+        const n = off.out.replace(/^UPDATE /, "");
+        console.log(colors.green(`  ✓ Scheduled DHIS2 imports switched off in the copy (${n} ${n === "1" ? "was" : "were"} on)`));
       } else if (/does not exist/.test(off.out)) {
         console.log(colors.dim("  (this version has no scheduled DHIS2 imports to switch off)"));
       } else {
@@ -543,6 +567,39 @@ async function startAndCheck(server: Server): Promise<void> {
   }
 }
 
+/** Gives a running copy its public address: nginx site, certificate, check. */
+async function publish(server: Server): Promise<void> {
+  const { domain, sitesAvailablePath, sitesEnabledPath } = getConfig();
+  const name = `${server.id}.${domain}`;
+  try {
+    step(`Setting up https://${name}...`);
+    await setupNginx(server, domain, sitesAvailablePath, sitesEnabledPath);
+    await setupSsl(server.id, domain);
+    if (!(await nginxIsActive())) {
+      throw new Error("nginx is NOT running after the certificate step; check it now: service nginx status");
+    }
+  } catch (error) {
+    throw new Error(
+      `${errorMessage(error)}\n  The copy itself is restored and running on port ${server.port}; only its public address is missing.\n  Once fixed, run: wb init-nginx ${server.id} && wb init-ssl ${server.id}`,
+    );
+  }
+  // Asked of this server's own nginx, so no resolver's cache matters. curl also
+  // checks that the certificate is valid for the name.
+  let result = { code: 1, stdout: "", stderr: "" };
+  for (let i = 0; i < 5; i++) {
+    result = await runCommand("curl", [
+      "-sS", "-o", "/dev/null", "-m", "15", "-w", "%{http_code}",
+      "--resolve", `${name}:443:127.0.0.1`, `https://${name}/`,
+    ]);
+    if (result.code === 0 && Number(result.stdout) < 500) {
+      console.log(colors.green(`  ✓ https://${name} is answering (HTTP ${result.stdout})`));
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  console.log(colors.yellow(`  ⚠️  https://${name} is set up but isn't answering properly (${result.stderr.trim() || `HTTP ${result.stdout}`})`));
+}
+
 async function restoreInto(store: ServerStore, plan: RestorePlan): Promise<void> {
   try {
     await restoreFiles(plan);
@@ -557,6 +614,7 @@ async function restoreInto(store: ServerStore, plan: RestorePlan): Promise<void>
     console.log(colors.green(`  ✓ Added '${plan.target.id}' to the config (port ${plan.target.port})`));
   }
   await startAndCheck(plan.target);
+  if (plan.isPublic) await publish(plan.target);
 }
 
 async function restoreInPlace(plan: RestorePlan): Promise<void> {
@@ -743,6 +801,14 @@ export async function handleRestore(
   }
   console.log("");
 
+  if (options.into) {
+    console.log(colors.dim(
+      options.isPublic
+        ? `  Public address: https://${options.into}.${getConfig().domain} (DNS record found; --no-public skips this)`
+        : "  Public address: none (--no-public)",
+    ));
+    console.log("");
+  }
   if (options.inPlace) {
     console.log(colors.yellow("⚠️  Each instance keeps running while its backup is restored next to it, then is stopped,"));
     console.log(colors.yellow("   its live folder is renamed (kept, not deleted), and it starts on the restored data."));
@@ -798,6 +864,12 @@ function printAfterHints(done: RestorePlan[]): void {
   const copies = done.filter((d) => d.mode === "into");
   const replaced = done.filter((d) => d.mode === "in-place" && d.asideDir);
   for (const c of copies) {
+    if (c.isPublic) {
+      console.log(`  Open it at https://${c.target.id}.${getConfig().domain}`);
+      console.log(colors.dim(`  It has the users and permissions from the time of the backup.`));
+      console.log(colors.dim(`  The copy is backed up nightly like any instance until it is removed.`));
+      continue;
+    }
     console.log(colors.dim(`  To open ${c.target.id} in a browser: create its DNS A record first, and don't look the name up`));
     console.log(colors.dim(`  before the record exists (a "not found" answer is cached for 30 minutes). Then:`));
     console.log(colors.dim(`    wb init-nginx ${c.target.id} && wb init-ssl ${c.target.id}`));
